@@ -462,6 +462,64 @@ In this example, blocks from 100000 to 200000 will be executed on the regtest ne
   2023-04-24-16:28:02.0881 INFO [clitool] [main]  ExecuteBlocks finished
 ```
 
+#### ExecuteBlocksAuto
+
+The `ExecuteBlocksAuto` command replays an entire segbuild chunk set, running as many chunks at once as memory holds. `ExecuteBlocks` replays one range in one thread; this one schedules every chunk in the set and verifies the same state roots, through the same replay loop.
+
+**Usage:**
+
+- `java -Xmx<heap> -cp rsk.jar co.rsk.cli.tools.ExecuteBlocksAuto -sd <segbuild_dir> -st <state_dir> -Xdatabase.dir=<snapshot> --<network_flag>`
+
+Workers are threads in one JVM, each with its own context, block store and trie store -- nothing is shared between them but the memory budget. That is what makes a single `-Xmx` the budget for the whole run: a resident chunk is a heap array, so the heap maximum is the real ceiling.
+
+Scheduling is by memory rather than by core count, because chunk sizes span three orders of magnitude. Each chunk's footprint is estimated as `--sizeFactor` times its size on disk plus `--overheadMb`; a worker is admitted whenever its estimate still fits in what is left of the budget, and the budget is returned as soon as a worker finishes. Small chunks therefore run several at a time and the largest run alone. The choice among those that fit is greedy -- largest first -- and deliberately not optimal: the optimum would need each chunk's running time, which is not known until it has run.
+
+**It writes to no database.** The only thing it writes is its state directory.
+
+**Options:**
+
+- `-sd, --segbuildDir`: Root directory of the segbuild chunk set. Required.
+- `-st, --stateDir`: Where completed chunks, findings and the stop flag are kept. Defaults to `execute-blocks-auto`.
+- `-fb, --fromBlock`, `-tb, --toBlock`: Narrow the scope. The default is the whole set, clipped to what the block store holds.
+- `-mm, --maxMemoryMb`: The budget. Defaults to this JVM's maximum heap less `--reserveMb`.
+- `-mw, --maxWorkers`: A ceiling whatever the memory allows. Defaults to the available processor count.
+- `-sf, --sizeFactor`, `-wo, --overheadMb`: The two terms of the footprint estimate.
+- `-r, --resume`: Skip chunks already recorded as completed in the state directory. On by default.
+- `-ps, --progressSeconds`: How often progress, rate and ETA are logged.
+- `-dr, --dryRun`: Print the work and what would start first, opening no database.
+- `-sb, --segbuildFallback`: As in `ExecuteBlocks`; every worker opens its own fallback.
+
+**Stopping and resuming:** a full-chain run takes hours. `touch <state_dir>/STOP`, or Ctrl-C, ends it at the next block boundary and waits for the workers to record what they finished. Completed chunks are recorded under `<state_dir>/done` with the range they covered, and a later run skips them; a record covering less than the range being asked for does not count. Findings are appended to `<state_dir>/findings.log` as well as logged.
+
+A state root that does not match stops the whole run. A chunk that fails for any other reason is recorded, and the others carry on.
+
+**Exit codes:** `0` when every chunk in scope completed, `1` when a state root did not match or a chunk could not be replayed, `2` when the run was stopped before it finished having found nothing.
+
+**Example:**
+
+```shell
+  java -Xmx24G -cp rsk.jar co.rsk.cli.tools.ExecuteBlocksAuto \
+    --segbuildDir /path/to/segbuild --stateDir /path/to/run-state \
+    -Xdatabase.dir=/path/to/snapshot --main
+```
+
+**Output:**
+
+Taken from a two-chunk run, so the shape of the output is real even though the run is small:
+
+```shell
+  INFO [clitool] [main]  Work: 2 chunk(s), 10001 blocks, 1363 MB of chunk on disk
+  INFO [clitool] [main]  Budget: 2000 MB across at most 4 worker(s); estimate is 1.15 x size + 200 MB each
+  INFO [clitool] [eba-worker-0]  Starting 011-3252956-3283388 blocks 3280000..3283388 (688 MB on disk, 991 MB estimated)
+  INFO [clitool] [eba-worker-1]  Starting 012-3283389-3314242 blocks 3283389..3290000 (674 MB on disk, 976 MB estimated)
+  INFO [clitool] [eba-watcher]  Progress 47.03% -- 4703/10001 blocks, 78 blocks/s, 0h01m00s elapsed, ETA 0h01m07s; 2 worker(s) holding 1967 of 2000 MB, 0 chunk(s) waiting
+  INFO [clitool] [eba-worker-0]  Finished 011-3252956-3283388: 3389 blocks in 0h01m23s (40 blocks/s), chunk held 755 MB against an estimate of 991 MB
+  INFO [clitool] [main]  Replayed 2 of 2 chunk(s), 10001 of 10001 blocks, in 0h02m17s
+  INFO [clitool] [main]  Every block from every chunk in scope matched its header's state root
+```
+
+The "chunk held ... against an estimate of ..." line is the one to calibrate `--sizeFactor` and `--overheadMb` from.
+
 #### ConnectBlocks
 
 The `ConnectBlocks` command is a tool for connecting blocks to a chain from an external source file.

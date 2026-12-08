@@ -20,14 +20,11 @@ package co.rsk.cli.tools;
 import co.rsk.RskContext;
 import co.rsk.cli.PicoCliToolRskContextAware;
 import co.rsk.core.bc.BlockExecutor;
-import co.rsk.core.bc.BlockResult;
-import co.rsk.crypto.Keccak256;
 import co.rsk.db.StateRootHandler;
 import co.rsk.trie.TrieStore;
 import co.rsk.trie.segbuild.SegbuildTrieStore;
 import co.rsk.util.NodeStopper;
 import com.google.common.annotations.VisibleForTesting;
-import org.ethereum.core.Block;
 import org.ethereum.db.BlockStore;
 import picocli.CommandLine;
 
@@ -36,7 +33,6 @@ import java.io.IOException;
 import java.lang.invoke.MethodHandles;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.util.Arrays;
 
 /**
  * The entry point for execute blocks CLI tool
@@ -161,76 +157,27 @@ public class ExecuteBlocks extends PicoCliToolRskContextAware {
      */
     private boolean executeBlocks(BlockExecutor blockExecutor, BlockStore blockStore, TrieStore trieStore,
                                   StateRootHandler stateRootHandler) {
-        SegbuildTrieStore segbuildStore = trieStore instanceof SegbuildTrieStore
-                ? (SegbuildTrieStore) trieStore
-                : null;
+        BlockRangeReplay replay = new BlockRangeReplay(blockExecutor, blockStore, trieStore, stateRootHandler);
+        SegbuildTrieStore segbuildStore = replay.getSegbuildStore();
 
         printInfo("Executing blocks {} to {} (trieStore={}, allowWrites={}, saveState={})",
                 fromBlockNumber, toBlockNumber, trieBackend, allowWrites, saveState);
 
-        boolean succeeded = true;
-        long executed = 0;
+        BlockRangeReplay.Result result = replay.replay(fromBlockNumber, toBlockNumber, saveState,
+                () -> false, block -> { });
 
-        for (long n = fromBlockNumber; n <= toBlockNumber; n++) {
-            Block block = blockStore.getChainBlockByNumber(n);
-
-            if (block == null) {
-                printError("Block number {} is not in the block store", n);
-                succeeded = false;
-                break;
-            }
-
-            Block parent = blockStore.getBlockByHash(block.getParentHash().getBytes());
-
-            if (parent == null) {
-                printError("Parent of block number {} is not in the block store", n);
-                succeeded = false;
-                break;
-            }
-
-            if (segbuildStore != null) {
-                // One chunk at a time is the intended access pattern: a chunk is self-contained
-                // for its own range, including the state root of the block before its first.
-                segbuildStore.positionAt(n);
-                segbuildStore.walkingStateRoot(parent.getStateRoot());
-            }
-
-            BlockResult blockResult = blockExecutor.execute(null, 0, block, parent.getHeader(), false, false, saveState);
-
-            String rejection = rejectionReasonOf(blockResult);
-            if (rejection != null) {
-                // A rejected block carries no final state, so the state root comparison below would
-                // fail with a NullPointerException and hide the reason it was rejected.
-                printError("Block number {} [{}] was rejected: {}", n, block.getPrintableHash(), rejection);
-                succeeded = false;
-                break;
-            }
-
-            Keccak256 stateRootHash = stateRootHandler.translate(block.getHeader());
-            if (!Arrays.equals(blockResult.getFinalState().getHash().getBytes(), stateRootHash.getBytes())) {
-                // A node the store could not serve is reported as a mismatch, because execution
-                // treats the failed read as an invalid transaction. Say what really happened.
-                if (segbuildStore != null && segbuildStore.getLastMiss() != null) {
-                    printError("Block number {} could not be executed: {}", n,
-                            segbuildStore.getLastMiss().getMessage());
-                } else {
-                    printError("Invalid state root block number " + n);
-                }
-                succeeded = false;
-                break;
-            }
-
-            executed++;
+        if (!result.isCompleted()) {
+            // The detail names the block it stopped on, so it stands on its own as the message.
+            printError("Replay did not complete: {}", result.getDetail());
         }
 
         if (allowWrites) {
-            trieStore.flush();
-            blockStore.flush();
+            replay.flush();
         }
 
-        if (succeeded) {
+        if (result.isCompleted()) {
             printInfo("Executed {} blocks from {} to {}; every state root matched",
-                    executed, fromBlockNumber, toBlockNumber);
+                    result.getBlocksExecuted(), fromBlockNumber, toBlockNumber);
             if (segbuildStore != null) {
                 printInfo("Segbuild chunks opened: {}", segbuildStore.getChunkOpenCount());
                 if (segbuildStore.isResident()) {
@@ -246,23 +193,7 @@ public class ExecuteBlocks extends PicoCliToolRskContextAware {
             }
         }
 
-        return succeeded;
-    }
-
-    /**
-     * Describes why execution produced no usable result, or null if it produced one.
-     */
-    @VisibleForTesting
-    static String rejectionReasonOf(BlockResult blockResult) {
-        if (blockResult == BlockResult.INTERRUPTED_EXECUTION_BLOCK_RESULT) {
-            return "execution was interrupted by an invalid transaction";
-        }
-
-        if (blockResult == null || blockResult.getFinalState() == null) {
-            return "execution produced no final state";
-        }
-
-        return null;
+        return result.isCompleted();
     }
 
     @VisibleForTesting

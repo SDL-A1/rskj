@@ -41,7 +41,7 @@ import static org.junit.jupiter.api.Assertions.assertLinesMatch;
 class ExecuteBlocksReplayTest {
 
     private static final Path SNAPSHOT =
-            Paths.get(System.getProperty("replay.snapshot", "/mnt/import/rskj-snapshot"));
+            Paths.get(System.getProperty("replay.snapshot", "/mnt/import/paseo/rskj-snapshot"));
     private static final Path SEGBUILD =
             Paths.get(System.getProperty("replay.segbuild", "/srv/segbuild-ro"));
 
@@ -64,6 +64,17 @@ class ExecuteBlocksReplayTest {
         Assumptions.assumeTrue(Files.isDirectory(SNAPSHOT), "no snapshot at " + SNAPSHOT);
     }
 
+    /**
+     * The unitrie backend, and the segbuild fallback that reads from it, need the snapshot to
+     * carry a unitrie. A snapshot holding only blocks, receipts and state roots is a perfectly
+     * good one for strict segbuild replay, and these cases simply do not apply to it.
+     */
+    private static void assumeUnitrie() {
+        assumeSnapshot();
+        Assumptions.assumeTrue(Files.isDirectory(SNAPSHOT.resolve("unitrie")),
+                "no unitrie under " + SNAPSHOT);
+    }
+
     private static void assumeSegbuild() {
         assumeSnapshot();
         Assumptions.assumeTrue(Files.isDirectory(SEGBUILD), "no segbuild at " + SEGBUILD);
@@ -71,15 +82,29 @@ class ExecuteBlocksReplayTest {
 
     @Test
     void replaysAgainstTheNodesOwnUnitrie() {
-        assumeSnapshot();
+        assumeUnitrie();
 
         assertEquals(0, replay("--trieStore", "UNITRIE"),
+                "every block should have matched its header's state root");
+    }
+
+    /**
+     * Strict segbuild: no fallback, so every node must come from the chunk itself. This is the
+     * only real-data case that needs no unitrie, and the one a snapshot holding blocks alone can
+     * still run.
+     */
+    @Test
+    void replaysAgainstSegbuildWithNoFallback() {
+        assumeSegbuild();
+
+        assertEquals(0, replay("--trieStore", "SEGBUILD", "--segbuildDir", SEGBUILD.toString()),
                 "every block should have matched its header's state root");
     }
 
     @Test
     void replaysAgainstSegbuild() {
         assumeSegbuild();
+        assumeUnitrie();
 
         assertEquals(0, replay("--trieStore", "SEGBUILD", "--segbuildDir", SEGBUILD.toString(),
                         "--segbuildFallback"),
@@ -90,6 +115,7 @@ class ExecuteBlocksReplayTest {
     @Test
     void bothBackendsAgreeWithTheHeaders() {
         assumeSegbuild();
+        assumeUnitrie();
 
         assertEquals(0, replay("--trieStore", "UNITRIE"));
         assertEquals(0, replay("--trieStore", "SEGBUILD", "--segbuildDir", SEGBUILD.toString(),
@@ -118,6 +144,7 @@ class ExecuteBlocksReplayTest {
     @Test
     void replayingWritesNothingToEitherDatabase() throws IOException {
         assumeSegbuild();
+        assumeUnitrie();
 
         List<String> snapshotBefore = manifest(SNAPSHOT);
         List<String> segbuildBefore = manifest(SEGBUILD);

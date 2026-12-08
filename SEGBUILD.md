@@ -36,13 +36,21 @@ experimental and unsupported, which is accurate about its status and
 misleading about whether it works — this path is exercised.
 
 ```sh
-JAVA_HOME=/path/to/jdk-17 ./gradlew :rskj-core:run \
-  --args="--fromBlock 3810000 --toBlock 3814999 \
-          --trieStore SEGBUILD \
-          --segbuildDir /path/to/segbuild \
-          --segbuildResident \
-          -Xdatabase.dir=/path/to/rskj-snapshot"
+JAVA_HOME=/path/to/jdk-17 ./gradlew :rskj-core:fatJar
+
+java -Xmx8G -cp rskj-core/build/libs/rskj-core-*-all.jar \
+  co.rsk.cli.tools.ExecuteBlocks \
+    --fromBlock 3810000 --toBlock 3814999 \
+    --trieStore SEGBUILD \
+    --segbuildDir /path/to/segbuild \
+    --segbuildResident \
+    -Xdatabase.dir=/path/to/rskj-snapshot \
+    --main
 ```
+
+Run the class, not `:rskj-core:run`: that task's main class is `co.rsk.Start`,
+so it starts a node and ignores every argument above. `-Xmx` is worth setting
+explicitly, because `--segbuildResident` costs the chunk's size in heap.
 
 | argument | what it is |
 |---|---|
@@ -56,14 +64,94 @@ partway through.
 
 ## Parallelism
 
-There is none inside the process, and that is deliberate. `SegbuildTrieStore`
-holds **one chunk open at a time** and is moved across boundaries with
-`positionAt(long)`.
+The unit of parallelism is **one chunk per worker**. `SegbuildTrieStore` holds
+**one chunk open at a time** and is moved across boundaries with
+`positionAt(long)`, so a worker owns a store, a context and a chunk, and
+workers share nothing. N workers over disjoint ranges scale with no
+coordination.
 
-Parallelism is **one process per chunk range** — the chunks share nothing, so N
-processes over disjoint ranges scale with no coordination. There is no built-in
-scheduler; pick the ranges from the directory names, which carry their own
-bounds (`NNN-firstBlock-lastBlock`).
+A worker can be a process or a thread, and both work because nothing is
+shared. Running it by hand is one `ExecuteBlocks` process per chunk range,
+with the ranges read off the directory names, which carry their own bounds
+(`NNN-firstBlock-lastBlock`). `ExecuteBlocksAuto`, below, instead runs worker
+threads in one JVM, which is what lets a single `-Xmx` be the budget for the
+whole run.
+
+### Replaying the whole set with one command
+
+`co.rsk.cli.tools.ExecuteBlocksAuto` does the scheduling that the previous
+section leaves to you. It replays every chunk in the set, running as many at
+once as memory holds, and verifies the same state roots `ExecuteBlocks` does —
+both go through the same replay loop, so neither can drift from the other.
+
+```sh
+java -Xmx24G -cp rskj-core/build/libs/rskj-core-*-all.jar \
+  co.rsk.cli.tools.ExecuteBlocksAuto \
+    --segbuildDir /path/to/segbuild \
+    --stateDir /path/to/run-state \
+    -Xdatabase.dir=/path/to/rskj-snapshot \
+    --main
+```
+
+It writes to no database. The only thing it writes is `--stateDir`.
+
+**Workers are threads in one JVM, not processes.** That is what makes a single
+`-Xmx` the budget: resident chunks are heap arrays, so the heap maximum is the
+real ceiling, and one number controls the whole run. Each worker still gets its
+own context, its own block store and its own `SegbuildTrieStore`, because a
+trie store holds one chunk open and an executor is not built to be driven by
+several threads — nothing is shared between workers but the budget.
+
+**Scheduling is by memory, not by core count.** Each chunk's footprint is
+estimated as `--sizeFactor` times its size on disk plus `--overheadMb`, a
+worker is admitted whenever its estimate still fits in what is left of the
+budget, and the budget is returned the moment a worker finishes. Small chunks
+therefore run several at a time and the largest run alone, with no schedule
+written down anywhere. The choice among the chunks that fit is greedy — largest
+first — which is not optimal and does not try to be: the optimum needs each
+chunk's running time, which is not known until it has run.
+
+The defaults for the estimate come from the per-worker footprints measured
+above, about `1.15 x size + 700 MB`. They are a starting point, not a
+measurement of your machine: every finished chunk logs what it actually held
+against what was estimated, which is the number to set `--sizeFactor` and
+`--overheadMb` from.
+
+| argument | what it is |
+|---|---|
+| `--segbuildDir` | the chunk set; every chunk in it is replayed |
+| `--stateDir` | where completed chunks, findings and the stop flag live |
+| `--maxMemoryMb` | the budget; defaults to this JVM's maximum heap less `--reserveMb` |
+| `--maxWorkers` | a ceiling whatever the memory allows; defaults to the core count |
+| `--sizeFactor`, `--overheadMb` | the two terms of the footprint estimate |
+| `--fromBlock`, `--toBlock` | narrow the scope; the default is the whole set |
+| `--dryRun` | print the work and what would start first, opening no database |
+
+The scope is clipped to what the block store actually holds, and says so. A
+chunk whose blocks are not in the snapshot is not replayed rather than failed.
+
+**It is built to be interrupted.** A full-chain run takes hours:
+
+- `touch <stateDir>/STOP`, or Ctrl-C, ends the run at the next *block*
+  boundary — not the next chunk boundary — and waits for the workers to record
+  what they finished.
+- Completed chunks are recorded under `<stateDir>/done`, with the range they
+  covered, and a later run skips them. A record that covers less than the range
+  being asked for does not count, which is what stops a run clipped to a short
+  block store from leaving a chunk's tail silently unverified.
+- Findings are appended to `<stateDir>/findings.log` as well as logged, because
+  the one line that matters must not depend on the terminal that was watching.
+- Progress, rate and ETA are logged every `--progressSeconds`, as a percentage
+  of the blocks in scope and per worker.
+
+A state root that does not match stops the whole run: the rest of the chain
+cannot make that finding less true, and hours of further output would bury it.
+A chunk that fails for any other reason — a missing node, a missing block — is
+recorded and the other chunks carry on.
+
+Exit codes are `0` when every chunk in scope completed, `1` when a state root
+did not match or a chunk could not be replayed, and `2` when the run was
+stopped before it finished having found nothing.
 
 ### How long the whole chain takes, and how many processes
 

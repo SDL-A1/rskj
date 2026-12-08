@@ -263,6 +263,7 @@ test {
     // tests silently keep using their defaults -- which is how a test aimed at one chunk
     // quietly measures another.
     ['segbuild.dir', 'segbuild.chunk', 'segbuild.resident',
+     'replay.snapshot', 'replay.segbuild',
      'bench.from', 'bench.to', 'bench.backend', 'bench.extra'].each { key ->
         if (System.getProperty(key) != null) {
             systemProperty(key, System.getProperty(key))
