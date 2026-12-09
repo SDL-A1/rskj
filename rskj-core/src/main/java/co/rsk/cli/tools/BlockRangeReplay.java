@@ -50,6 +50,28 @@ import java.util.function.LongConsumer;
  */
 public final class BlockRangeReplay {
 
+    /**
+     * Told about each block a survey passes over instead of stopping on.
+     *
+     * <p>A verification run ends its range at the first block it cannot execute, which is right
+     * when the question is "does this range still agree with history" -- the answer is already no.
+     * It is wrong when the question is "what is this chunk missing", because one stop reports one
+     * node and says nothing about the rest. A survey answers the second question by recording the
+     * failure and carrying on, which is sound here: every block executes from its parent's state
+     * root, so a block that failed leaves nothing behind to corrupt the next one.
+     */
+    @FunctionalInterface
+    public interface SurveyRecorder {
+
+        /**
+         * @param miss the node the chunk could not serve, or null when the block failed for some
+         *             other reason -- a mismatch, or a transaction rejected on its own merits
+         * @return true to carry on with the next block, false to end the range here
+         */
+        boolean found(long blockNumber, Outcome outcome, String detail,
+                       @Nullable SegbuildTrieStore.SegbuildMissingNodeException miss);
+    }
+
     /** How a replay ended. Only {@link #COMPLETED} means the whole range was verified. */
     public enum Outcome {
         /** Every block in the range executed and matched its header's state root. */
@@ -63,7 +85,12 @@ public final class BlockRangeReplay {
         /** The caller asked to stop, between blocks. Says nothing about the blocks not reached. */
         STOPPED,
         /** The store or the executor threw. A damaged chunk arrives here. */
-        FAILED
+        FAILED,
+        /**
+         * A survey reached the end of the range, having recorded rather than stopped on whatever
+         * it could not execute. Says nothing about whether the range agrees with history.
+         */
+        SURVEYED
     }
 
     /** What a replay did, and why it stopped. */
@@ -74,6 +101,9 @@ public final class BlockRangeReplay {
         private final long stoppedAt;
         private final String detail;
         private final Throwable cause;
+
+        @Nullable
+        private SegbuildTrieStore.SegbuildMissingNodeException miss;
 
         private Result(Outcome outcome, long blocksExecuted, long stoppedAt, String detail,
                        @Nullable Throwable cause) {
@@ -110,6 +140,12 @@ public final class BlockRangeReplay {
 
         public boolean isCompleted() {
             return outcome == Outcome.COMPLETED;
+        }
+
+        /** The node the chunk could not serve, when that is why this result exists. */
+        @Nullable
+        public SegbuildTrieStore.SegbuildMissingNodeException getMiss() {
+            return miss;
         }
 
         /**
@@ -153,25 +189,55 @@ public final class BlockRangeReplay {
      */
     public Result replay(long fromBlock, long toBlock, boolean saveState,
                          @Nonnull BooleanSupplier stopRequested, @Nonnull LongConsumer blockDone) {
+        return replay(fromBlock, toBlock, saveState, stopRequested, blockDone, null);
+    }
+
+    /**
+     * Replays {@code [fromBlock..toBlock]} inclusive.
+     *
+     * @param survey when given, a block that cannot be executed is reported to it and the range
+     *               carries on rather than ending; see {@link SurveyRecorder}
+     */
+    public Result replay(long fromBlock, long toBlock, boolean saveState,
+                         @Nonnull BooleanSupplier stopRequested, @Nonnull LongConsumer blockDone,
+                         @Nullable SurveyRecorder survey) {
         long executed = 0;
+        long recorded = 0;
 
         for (long n = fromBlock; n <= toBlock; n++) {
             if (stopRequested.getAsBoolean()) {
                 return new Result(Outcome.STOPPED, executed, n, "stop requested before block " + n, null);
             }
 
+            Result failure;
             try {
-                Result failure = replayOne(n, saveState);
-                if (failure != null) {
+                failure = replayOne(n, saveState);
+            } catch (RuntimeException e) {
+                failure = new Result(Outcome.FAILED, 0, 0,
+                        "block " + n + " threw " + e.getClass().getSimpleName() + ": " + e.getMessage(), e);
+            }
+
+            if (failure != null) {
+                // A block the store does not hold ends the range whatever the mode: every block
+                // after it is missing too, and surveying them would report the snapshot's end as
+                // thousands of gaps.
+                if (survey == null || failure.outcome == Outcome.MISSING_BLOCK
+                        || !survey.found(n, failure.outcome, failure.detail, failure.miss)) {
                     return new Result(failure.outcome, executed, n, failure.detail, failure.cause);
                 }
-            } catch (RuntimeException e) {
-                return new Result(Outcome.FAILED, executed, n,
-                        "block " + n + " threw " + e.getClass().getSimpleName() + ": " + e.getMessage(), e);
+
+                recorded++;
+                continue;
             }
 
             executed++;
             blockDone.accept(n);
+        }
+
+        if (survey != null) {
+            return new Result(Outcome.SURVEYED, executed, toBlock, String.format(
+                    "surveyed %d to %d: %d blocks executed, %d recorded as unexecutable",
+                    fromBlock, toBlock, executed, recorded), null);
         }
 
         return new Result(Outcome.COMPLETED, executed, toBlock,
@@ -184,6 +250,13 @@ public final class BlockRangeReplay {
      */
     @Nullable
     private Result replayOne(long n, boolean saveState) {
+        // Held so that a miss can be attributed to this block rather than to any earlier one.
+        // The store's record of the last miss is sticky, so comparing identity is what
+        // distinguishes "a node was missing while executing this block" from "a node was
+        // missing at some point during this run".
+        SegbuildTrieStore.SegbuildMissingNodeException missBefore =
+                segbuildStore == null ? null : segbuildStore.getLastMiss();
+
         Block block = blockStore.getChainBlockByNumber(n);
 
         if (block == null) {
@@ -209,6 +282,20 @@ public final class BlockRangeReplay {
         if (rejection != null) {
             // A rejected block carries no final state, so the state root comparison below would
             // fail with a NullPointerException and hide the reason it was rejected.
+            //
+            // A node the chunk could not serve can arrive here rather than as a mismatch: the
+            // read fails inside a transaction, the transaction is treated as invalid, and the
+            // block is reported as interrupted. Saying only that a transaction was invalid would
+            // send the reader hunting for a consensus divergence that is not there, so the miss
+            // is named whenever one happened while this block was executing.
+            SegbuildTrieStore.SegbuildMissingNodeException miss = missDuring(missBefore);
+            if (miss != null) {
+                return failure(Outcome.FAILED, String.format(
+                        "block number %d [%s] could not be executed -- a transaction read a node "
+                                + "the chunk does not hold, which execution reports as an invalid "
+                                + "transaction: %s", n, block.getPrintableHash(), miss.getMessage()), miss);
+            }
+
             return failure(Outcome.REJECTED, String.format("block number %d [%s] was rejected: %s",
                     n, block.getPrintableHash(), rejection));
         }
@@ -217,9 +304,10 @@ public final class BlockRangeReplay {
         if (!Arrays.equals(blockResult.getFinalState().getHash().getBytes(), stateRootHash.getBytes())) {
             // A node the store could not serve is reported as a mismatch, because execution
             // treats the failed read as an invalid transaction. Say what really happened.
-            if (segbuildStore != null && segbuildStore.getLastMiss() != null) {
+            SegbuildTrieStore.SegbuildMissingNodeException miss = missDuring(missBefore);
+            if (miss != null) {
                 return failure(Outcome.FAILED, "block number " + n + " could not be executed: "
-                        + segbuildStore.getLastMiss().getMessage());
+                        + miss.getMessage(), miss);
             }
             return failure(Outcome.MISMATCH, "invalid state root block number " + n);
         }
@@ -243,8 +331,31 @@ public final class BlockRangeReplay {
         return null;
     }
 
+    /**
+     * The miss that happened while the current block executed, or null if none did.
+     *
+     * @param missBefore the store's last miss as it stood before the block started
+     */
+    @Nullable
+    private SegbuildTrieStore.SegbuildMissingNodeException missDuring(
+            @Nullable SegbuildTrieStore.SegbuildMissingNodeException missBefore) {
+        if (segbuildStore == null) {
+            return null;
+        }
+
+        SegbuildTrieStore.SegbuildMissingNodeException miss = segbuildStore.getLastMiss();
+        return miss == missBefore ? null : miss;
+    }
+
     private static Result failure(Outcome outcome, String detail) {
-        return new Result(outcome, 0, 0, detail, null);
+        return failure(outcome, detail, null);
+    }
+
+    private static Result failure(Outcome outcome, String detail,
+                                  @Nullable SegbuildTrieStore.SegbuildMissingNodeException miss) {
+        Result result = new Result(outcome, 0, 0, detail, null);
+        result.miss = miss;
+        return result;
     }
 
     /** The segbuild store behind this replay, or null when another backend is in use. */

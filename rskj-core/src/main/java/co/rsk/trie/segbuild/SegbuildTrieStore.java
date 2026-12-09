@@ -237,8 +237,22 @@ public class SegbuildTrieStore implements TrieStore {
         return cacheHitCount;
     }
 
+    /** Set to print where a miss came from. Diagnostic only; off by default. */
+    private static final boolean TRACE_MISSES =
+            Boolean.getBoolean("segbuild.miss.stack");
+
     private SegbuildMissingNodeException recordMiss(SegbuildMissingNodeException e) {
         lastMiss = e;
+        if (TRACE_MISSES) {
+            // The message names the key; only the stack names the caller that
+            // wanted it, which is what tells one client's read set from
+            // another's. Printed rather than logged so it survives whatever
+            // swallows the exception on the way out -- execution turns a
+            // failed read into an invalid transaction, and the stack is gone
+            // by the time anyone sees the result.
+            System.err.println("@@ segbuild miss: " + e.getMessage());
+            new Throwable("@@ read issued here").printStackTrace(System.err);
+        }
         return e;
     }
 
@@ -510,12 +524,24 @@ public class SegbuildTrieStore implements TrieStore {
     public static class SegbuildMissingNodeException extends RuntimeException {
         private static final long serialVersionUID = 1L;
 
+        private final String nodeHash;
+        private final String stateRoot;
+        private final String key;
+
         public SegbuildMissingNodeException(@Nullable SegbuildChunk chunk, byte[] hash, String kind) {
             this(chunk, hash, kind, null);
         }
 
         public SegbuildMissingNodeException(@Nullable SegbuildChunk chunk, byte[] hash, String kind,
                                             @Nullable byte[] stateRoot) {
+            // Through a private constructor so the key is read from the thread's read context
+            // exactly once: it is the context of the failed read, and anything that touches the
+            // trie between two reads of it would make the second answer a different question.
+            this(chunk, hash, kind, stateRoot, describeKey());
+        }
+
+        private SegbuildMissingNodeException(@Nullable SegbuildChunk chunk, byte[] hash, String kind,
+                                             @Nullable byte[] stateRoot, String key) {
             super(String.format(
                     "Segbuild %s does not contain %s %s. Inside a chunk's range this means the chunk "
                             + "is damaged or incomplete; it must not be read as an absent key. "
@@ -525,7 +551,26 @@ public class SegbuildTrieStore implements TrieStore {
                     ByteUtil.toHexString(Arrays.copyOf(hash, hash.length)),
                     ByteUtil.toHexString(Arrays.copyOf(hash, hash.length)),
                     stateRoot == null ? "(unknown)" : ByteUtil.toHexString(stateRoot),
-                    describeKey()));
+                    key));
+
+            this.nodeHash = ByteUtil.toHexString(Arrays.copyOf(hash, hash.length));
+            this.stateRoot = stateRoot == null ? "(unknown)" : ByteUtil.toHexString(stateRoot);
+            this.key = key;
+        }
+
+        /** The node the chunk could not serve, in hex. */
+        public String getNodeHash() {
+            return nodeHash;
+        }
+
+        /** The state root the walk started from, in hex, or {@code (unknown)}. */
+        public String getStateRoot() {
+            return stateRoot;
+        }
+
+        /** The trie key being read when the walk died, in hex, or {@code (none recorded)}. */
+        public String getKey() {
+            return key;
         }
 
         private static String describeKey() {

@@ -51,6 +51,9 @@ class ExecuteBlocksAutoTest {
     private static final long SMALL_CHUNK_TO = 9230008;
     private static final String SMALL_CHUNK = "096-9229944-9230008";
 
+    /** A chunk known to be missing the Bridge federation-format path from its very first block. */
+    private static final String BROKEN_CHUNK = "901-387855-456476";
+
     @TempDir
     private Path work;
 
@@ -237,6 +240,52 @@ class ExecuteBlocksAutoTest {
                 }
             }).collect(java.util.stream.Collectors.toList());
         }
+    }
+
+    /**
+     * A survey does not stop at the first node a chunk cannot serve: it records it and carries on,
+     * so one pass enumerates the whole gap rather than its first element.
+     *
+     * <p>Run against chunk 901, which is known to lack the Bridge's {@code
+     * newFederationFormatVersion} path -- rustock derives that value from activation heights and
+     * never reads the cell, so nothing on its path was captured. A verification run ends at block
+     * 387,855; a survey must get past it and write a work list.
+     */
+    @Test
+    void aSurveyEnumeratesGapsInsteadOfStoppingAtTheFirst() throws IOException {
+        assumeDatabases();
+        Assumptions.assumeTrue(Files.isDirectory(SEGBUILD.resolve(BROKEN_CHUNK)),
+                "no chunk " + BROKEN_CHUNK + " under " + SEGBUILD);
+
+        Path state = work.resolve("survey");
+        List<String> args = new ArrayList<>(List.of(
+                "--segbuildDir", SEGBUILD.toString(),
+                "--fromBlock", "387855", "--toBlock", "387954",
+                "--stateDir", state.toString(),
+                "--survey",
+                "--maxWorkers", "1", "--maxMemoryMb", "2048", "--overheadMb", "16",
+                "-Xdatabase.dir=" + SNAPSHOT, "--main"));
+
+        int status = run(args.toArray(new String[0]));
+
+        Path gaps = state.resolve("gaps.tsv");
+        assertTrue(Files.isRegularFile(gaps), "a survey should have written " + gaps);
+
+        List<String> rows = Files.readAllLines(gaps).stream()
+                .filter(line -> !line.startsWith("#") && !line.isBlank())
+                .collect(java.util.stream.Collectors.toList());
+
+        assertTrue(rows.size() > 1,
+                "a survey should record more than the one block a verification run stops at, got: " + rows);
+
+        for (String row : rows) {
+            String[] columns = row.split("\t");
+            assertTrue(columns.length >= 2, "every row needs block and chunk columns: " + row);
+            assertEquals(BROKEN_CHUNK, columns[1], "second column is the chunk directory name");
+            assertTrue(Long.parseLong(columns[0]) >= 387855, "first column is a block number: " + row);
+        }
+
+        assertEquals(0, status, "gaps are not a failure of the survey itself");
     }
 
     /** A stop flag left over from a previous run would stop the next one before it began. */

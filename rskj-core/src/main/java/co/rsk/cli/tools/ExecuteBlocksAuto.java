@@ -41,6 +41,8 @@ import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.io.PrintWriter;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -161,6 +163,28 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
                     + "exit without opening a database (default: ${DEFAULT-VALUE}).")
     private boolean dryRun;
 
+    @CommandLine.Option(names = {"-sv", "--survey"}, defaultValue = "false",
+            description = "Record what a chunk cannot serve and carry on to the next block, "
+                    + "instead of ending the chunk at its first failure (default: ${DEFAULT-VALUE}). "
+                    + "Turns the run from a verification into an enumeration: one pass lists every "
+                    + "node the set is missing rather than one node per chunk. Use a state "
+                    + "directory of its own, because a surveyed chunk is recorded as done without "
+                    + "having been verified.")
+    private boolean survey;
+
+    @CommandLine.Option(names = {"-gf", "--gapFile"},
+            description = "Where a survey writes what it found (default: gaps.tsv under "
+                    + "--stateDir). Tab-separated, block first and chunk second, which is the "
+                    + "work-list format rustock's repair_segments reads; the node, state root and "
+                    + "key follow in further columns, which that tool ignores.")
+    private String gapFile;
+
+    @CommandLine.Option(names = {"-mg", "--maxGaps"}, defaultValue = "2000000",
+            description = "Stop recording after this many distinct gaps (default: ${DEFAULT-VALUE}). "
+                    + "A cap keeps a pathological run from filling the disk; the work list stays "
+                    + "usable, since repairing any affected block repairs the chunk's walk to it.")
+    private long maxGaps;
+
     @CommandLine.Option(names = {"-sb", "--segbuildFallback"}, defaultValue = "false",
             description = "Serve a node a chunk does not hold from the node's own unitrie instead "
                     + "of failing (default: ${DEFAULT-VALUE}). Needs a unitrie under the database "
@@ -171,6 +195,28 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
     private final AtomicBoolean stopRequested = new AtomicBoolean();
 
     private final AtomicLong blocksDone = new AtomicLong();
+
+    /** Distinct chunk/block/node triples a survey has written, so a repeat read is written once. */
+    private final Set<String> gapsSeen = ConcurrentHashMap.newKeySet();
+
+    private final AtomicLong gapsRecorded = new AtomicLong();
+    private final AtomicLong gapsDropped = new AtomicLong();
+    private final AtomicLong blocksUnexecutable = new AtomicLong();
+    private final AtomicLong mismatches = new AtomicLong();
+
+    @Nullable
+    private PrintWriter gapWriter;
+
+    /**
+     * One entry per distinct chunk/key/node, however many blocks hit it.
+     *
+     * <p>The per-block file is the work list a repair consumes; this is the one a person reads. A
+     * node a chunk lacks is read by every block in its range, so the per-block file says the same
+     * thing sixty thousand times and the shape of the problem is only visible collapsed.
+     */
+    private final Map<String, long[]> gapSummary = new ConcurrentHashMap<>();
+
+    private final Map<String, String> gapSummaryDetail = new ConcurrentHashMap<>();
     private final Map<String, WorkerStatus> active = new ConcurrentHashMap<>();
     private final List<String> findings = new CopyOnWriteArrayList<>();
 
@@ -461,6 +507,22 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
             return 1;
         }
 
+        if (survey) {
+            Path file = gapFile == null ? state.resolve("gaps.tsv") : Paths.get(gapFile);
+            try {
+                gapWriter = new PrintWriter(Files.newBufferedWriter(file, StandardCharsets.UTF_8,
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND));
+                gapWriter.printf("# survey of %s against %s, started %s%n", segbuildDir,
+                        Paths.get(stateDir), new java.util.Date());
+                gapWriter.printf("# block\tchunk\tkey\tnode\tstateRoot%n");
+                gapWriter.flush();
+            } catch (IOException e) {
+                printError("Cannot open the gap file {}: {}", file, e.getMessage());
+                return 1;
+            }
+            printInfo("Survey: recording what cannot be executed to {} and carrying on", file);
+        }
+
         totalBlocksInScope = jobs.stream().mapToLong(SegbuildWorkQueue.Job::getBlockCount).sum();
         startedAtMillis = System.currentTimeMillis();
 
@@ -491,6 +553,13 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
 
         watcher.interrupt();
         removeShutdownHook(stopper);
+
+        if (gapWriter != null) {
+            gapWriter.flush();
+            gapWriter.close();
+        }
+
+        writeGapSummary(state);
 
         return report(jobs, completedChunks.get(), failed);
     }
@@ -621,7 +690,7 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
             try {
                 BlockRangeReplay.Result result = replayChunk(job);
 
-                if (result.isCompleted()) {
+                if (result.isCompleted() || result.getOutcome() == BlockRangeReplay.Outcome.SURVEYED) {
                     completedChunks.incrementAndGet();
                     recordDone(state, job, result);
                 } else if (result.getOutcome() != BlockRangeReplay.Outcome.STOPPED) {
@@ -667,14 +736,21 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
                     false, stopRequested::get, block -> {
                         status.currentBlock = block;
                         blocksDone.incrementAndGet();
-                    });
+                    },
+                    survey ? (block, outcome, detail, miss) -> recordGap(job, block, outcome, detail, miss)
+                            : null);
 
             long seconds = elapsedSeconds(startedAt);
             SegbuildTrieStore store = replay.getSegbuildStore();
             SegbuildResidentChunk chunk = store == null ? null : store.getResidentChunk();
             long heldMb = chunk == null ? 0 : chunk.heapBytes() >> 20;
 
-            if (result.isCompleted()) {
+            if (result.getOutcome() == BlockRangeReplay.Outcome.SURVEYED) {
+                printInfo("Surveyed {}: {} in {} ({} blocks/s), chunk held {} MB "
+                                + "against an estimate of {} MB",
+                        job.getName(), result.getDetail(), formatDuration(seconds),
+                        result.getBlocksExecuted() / seconds, heldMb, job.getMemoryBytes() >> 20);
+            } else if (result.isCompleted()) {
                 printInfo("Finished {}: {} blocks in {} ({} blocks/s), chunk held {} MB "
                                 + "against an estimate of {} MB",
                         job.getName(), result.getBlocksExecuted(), formatDuration(seconds),
@@ -698,6 +774,87 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
         } finally {
             context.close();
         }
+    }
+
+    /**
+     * Records one block a survey could not execute, and says whether to carry on.
+     *
+     * <p>Written as it happens rather than at the end: a survey of the whole chain runs for most
+     * of a day, and a work list that only exists once the run finishes is a work list that a
+     * power cut throws away.
+     *
+     * <p>Repeats are dropped. A node a chunk lacks is usually read by every block in its range, so
+     * writing each read would turn a few thousand real gaps into millions of lines saying the same
+     * thing. What the repair needs is each affected block once.
+     */
+    private boolean recordGap(SegbuildWorkQueue.Job job, long block, BlockRangeReplay.Outcome outcome,
+                              String detail, @Nullable SegbuildTrieStore.SegbuildMissingNodeException miss) {
+        blocksUnexecutable.incrementAndGet();
+
+        if (outcome == BlockRangeReplay.Outcome.MISMATCH) {
+            // Not a gap: the chunk served every node and the answer still disagreed with the
+            // header. A survey carries on so one run sees them all, but this is the finding the
+            // whole exercise exists to make, so it is counted and shouted about separately.
+            mismatches.incrementAndGet();
+            printError("STATE ROOT MISMATCH in {} at block {}: {}", job.getName(), block, detail);
+        }
+
+        String node = miss == null ? "-" : miss.getNodeHash();
+        String stateRoot = miss == null ? "-" : miss.getStateRoot();
+        String key = miss == null ? "-" : miss.getKey();
+
+        String shape = job.getName() + "\t" + key + "\t" + node;
+        gapSummary.compute(shape, (ignored, counts) -> counts == null
+                ? new long[] {1, block, block}
+                : new long[] {counts[0] + 1, Math.min(counts[1], block), Math.max(counts[2], block)});
+        gapSummaryDetail.putIfAbsent(shape, outcome.name());
+
+        if (!gapsSeen.add(job.getName() + "|" + block + "|" + node)) {
+            return true;
+        }
+
+        if (gapsRecorded.get() >= maxGaps) {
+            if (gapsDropped.incrementAndGet() == 1) {
+                printError("Gap cap of {} reached; further gaps are counted but not written", maxGaps);
+            }
+            return true;
+        }
+
+        gapsRecorded.incrementAndGet();
+        synchronized (this) {
+            if (gapWriter != null) {
+                gapWriter.printf("%d\t%s\t%s\t%s\t%s%n", block, job.getName(), key, node, stateRoot);
+                gapWriter.flush();
+            }
+        }
+
+        return true;
+    }
+
+    /** Writes the collapsed view of a survey: one row per chunk, key and node. */
+    private void writeGapSummary(Path state) {
+        if (!survey || gapSummary.isEmpty()) {
+            return;
+        }
+
+        Path file = state.resolve("gaps-summary.tsv");
+        try (PrintWriter out = new PrintWriter(Files.newBufferedWriter(file, StandardCharsets.UTF_8))) {
+            out.printf("# distinct gaps, collapsed from the per-block work list%n");
+            out.printf("# chunk\tkey\tnode\toutcome\tblocks\tfirstBlock\tlastBlock%n");
+            gapSummary.entrySet().stream()
+                    .sorted(Map.Entry.comparingByKey())
+                    .forEach(e -> {
+                        long[] c = e.getValue();
+                        out.printf("%s\t%s\t%d\t%d\t%d%n", e.getKey(),
+                                gapSummaryDetail.getOrDefault(e.getKey(), "?"), c[0], c[1], c[2]);
+                    });
+        } catch (IOException e) {
+            printError("Cannot write the gap summary to {}: {}", file, e.getMessage());
+            return;
+        }
+
+        printInfo("{} distinct gap(s) -- chunk, key and node -- summarised in {}",
+                gapSummary.size(), file);
     }
 
     // ----------------------------------------------------------- run state
@@ -769,6 +926,31 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
         long seconds = elapsedSeconds(startedAtMillis);
         printInfo("Replayed {} of {} chunk(s), {} of {} blocks, in {}",
                 completed, jobs.size(), blocksDone.get(), totalBlocksInScope, formatDuration(seconds));
+
+        if (survey) {
+            printInfo("Survey: {} block(s) could not be executed, {} distinct gap(s) recorded{}",
+                    blocksUnexecutable.get(), gapsRecorded.get(),
+                    gapsDropped.get() > 0 ? " (" + gapsDropped.get() + " dropped at the cap)" : "");
+            printInfo("Work list for rustock's repair_segments: {}",
+                    gapFile == null ? Paths.get(stateDir).resolve("gaps.tsv") : Paths.get(gapFile));
+
+            if (mismatches.get() > 0) {
+                printError("{} block(s) served every node they asked for and STILL disagreed with "
+                        + "their header. Those are not gaps; they are consensus findings, and the "
+                        + "gap file marks them with a '-' node.", mismatches.get());
+                return 1;
+            }
+
+            if (!failed.isEmpty()) {
+                printError("{} chunk(s) ended early even in survey mode:", failed.size());
+                for (String finding : findings) {
+                    printError("  {}", finding);
+                }
+                return 1;
+            }
+
+            return completed < jobs.size() ? 2 : 0;
+        }
 
         if (!failed.isEmpty()) {
             printError("{} chunk(s) did not complete:", failed.size());
