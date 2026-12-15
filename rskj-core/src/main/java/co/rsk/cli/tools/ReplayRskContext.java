@@ -24,6 +24,7 @@ import co.rsk.db.StateRootsStoreImpl;
 import co.rsk.trie.TrieStore;
 import co.rsk.trie.TrieStoreImpl;
 import co.rsk.trie.segbuild.SegbuildChunkIndex;
+import co.rsk.trie.segbuild.SegbuildLlwTrieStore;
 import co.rsk.trie.segbuild.SegbuildTrieStore;
 import org.ethereum.datasource.DataSourceWithCache;
 import org.ethereum.datasource.DbKind;
@@ -80,6 +81,9 @@ public class ReplayRskContext extends RskContext {
 
     @Nullable
     private SegbuildTrieStore segbuildTrieStore;
+    private SegbuildLlwTrieStore llwTrieStore;
+    private final boolean segbuildLlw;
+    private final int segbuildLlwWindow;
 
     public ReplayRskContext(String[] args, TrieBackend trieBackend, @Nullable Path segbuildRoot, boolean allowWrites) {
         this(args, trieBackend, segbuildRoot, allowWrites, false);
@@ -92,12 +96,32 @@ public class ReplayRskContext extends RskContext {
 
     public ReplayRskContext(String[] args, TrieBackend trieBackend, @Nullable Path segbuildRoot,
                             boolean allowWrites, boolean segbuildFallback, boolean segbuildResident) {
+        this(args, trieBackend, segbuildRoot, allowWrites, segbuildFallback, segbuildResident, false);
+    }
+
+    public ReplayRskContext(String[] args, TrieBackend trieBackend, @Nullable Path segbuildRoot,
+                            boolean allowWrites, boolean segbuildFallback, boolean segbuildResident,
+                            boolean segbuildLlw) {
+        this(args, trieBackend, segbuildRoot, allowWrites, segbuildFallback, segbuildResident, segbuildLlw, 0);
+    }
+
+    public ReplayRskContext(String[] args, TrieBackend trieBackend, @Nullable Path segbuildRoot,
+                            boolean allowWrites, boolean segbuildFallback, boolean segbuildResident,
+                            boolean segbuildLlw, int segbuildLlwWindow) {
         super(args);
+        this.segbuildLlwWindow = segbuildLlwWindow;
         this.trieBackend = trieBackend;
         this.segbuildRoot = segbuildRoot;
         this.allowWrites = allowWrites;
         this.segbuildFallback = segbuildFallback;
         this.segbuildResident = segbuildResident;
+        this.segbuildLlw = segbuildLlw;
+    }
+
+    /** The store keeping the replay's own writes, when a reduced chunk is being read. */
+    @Nullable
+    public SegbuildLlwTrieStore getLlwTrieStore() {
+        return llwTrieStore;
     }
 
     public boolean isAllowWrites() {
@@ -130,8 +154,16 @@ public class ReplayRskContext extends RskContext {
             TrieStore fallback = segbuildFallback ? buildUnitrieStore(trieStorePath) : null;
             // Same node-cache budget the unitrie backend gets, so the two are comparable. Ignored
             // in resident mode, where a cache in front of a resident chunk only duplicates it.
-            segbuildTrieStore = new SegbuildTrieStore(SegbuildChunkIndex.scan(segbuildRoot), fallback,
+            SegbuildChunkIndex index = SegbuildChunkIndex.read(segbuildRoot);
+            segbuildTrieStore = new SegbuildTrieStore(index, fallback,
                     getRskSystemProperties().getStatesCacheSize(), segbuildResident);
+            if (segbuildLlw) {
+                // A reduced chunk needs the replay's own writes kept, because every block is
+                // re-seeded from the store using the parent's state root -- which the previous
+                // block wrote.
+                llwTrieStore = new SegbuildLlwTrieStore(segbuildTrieStore, index, segbuildLlwWindow);
+                return llwTrieStore;
+            }
             return segbuildTrieStore;
         }
 

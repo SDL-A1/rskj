@@ -22,6 +22,7 @@ import co.rsk.core.bc.BlockResult;
 import co.rsk.crypto.Keccak256;
 import co.rsk.db.StateRootHandler;
 import co.rsk.trie.TrieStore;
+import co.rsk.trie.segbuild.SegbuildLlwTrieStore;
 import co.rsk.trie.segbuild.SegbuildTrieStore;
 import com.google.common.annotations.VisibleForTesting;
 import org.ethereum.core.Block;
@@ -170,6 +171,7 @@ public final class BlockRangeReplay {
 
     @Nullable
     private final SegbuildTrieStore segbuildStore;
+    private final SegbuildLlwTrieStore llwStore;
 
     public BlockRangeReplay(@Nonnull BlockExecutor blockExecutor, @Nonnull BlockStore blockStore,
                             @Nonnull TrieStore trieStore, @Nonnull StateRootHandler stateRootHandler) {
@@ -177,7 +179,16 @@ public final class BlockRangeReplay {
         this.blockStore = blockStore;
         this.trieStore = trieStore;
         this.stateRootHandler = stateRootHandler;
-        this.segbuildStore = trieStore instanceof SegbuildTrieStore ? (SegbuildTrieStore) trieStore : null;
+        // A reads-only chunk is read through a store that also keeps what the replay writes,
+        // because this loop re-seeds every block from the store using the parent's state root --
+        // a node the previous block wrote. The chunk's own store is still wanted underneath, for
+        // positioning and for the miss it records.
+        this.llwStore = trieStore instanceof SegbuildLlwTrieStore ? (SegbuildLlwTrieStore) trieStore : null;
+        if (llwStore != null) {
+            this.segbuildStore = llwStore.getReads();
+        } else {
+            this.segbuildStore = trieStore instanceof SegbuildTrieStore ? (SegbuildTrieStore) trieStore : null;
+        }
     }
 
     /**
@@ -269,14 +280,26 @@ public final class BlockRangeReplay {
             return failure(Outcome.MISSING_BLOCK, "parent of block number " + n + " is not in the block store");
         }
 
-        if (segbuildStore != null) {
+        if (llwStore != null) {
+            // Advances the chunk and retires whatever has fallen out of the window or past its
+            // recorded expiry. It positions the chunk underneath, so the branch below is not
+            // also taken.
+            llwStore.positionAt(n);
+            segbuildStore.walkingStateRoot(parent.getStateRoot());
+        } else if (segbuildStore != null) {
             // One chunk at a time is the intended access pattern: a chunk is self-contained
             // for its own range, including the state root of the block before its first.
             segbuildStore.positionAt(n);
             segbuildStore.walkingStateRoot(parent.getStateRoot());
         }
 
-        BlockResult blockResult = blockExecutor.execute(null, 0, block, parent.getHeader(), false, false, saveState);
+        co.rsk.trie.TrieReadContext.executingBlock(n);
+        BlockResult blockResult;
+        try {
+            blockResult = blockExecutor.execute(null, 0, block, parent.getHeader(), false, false, saveState);
+        } finally {
+            co.rsk.trie.TrieReadContext.executingBlock(null);
+        }
 
         String rejection = rejectionReasonOf(blockResult);
         if (rejection != null) {

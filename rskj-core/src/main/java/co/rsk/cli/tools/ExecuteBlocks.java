@@ -94,6 +94,21 @@ public class ExecuteBlocks extends PicoCliToolRskContextAware {
                     + "--saveState can be used.")
     private boolean allowWrites;
 
+    @CommandLine.Option(names = {"-sl", "--segbuildLlw"}, defaultValue = "false",
+            description = "Read a reduced (reads-only) chunk set, keeping the nodes this replay "
+                    + "writes: the last n blocks of them plus the long-lived ones the chunk's "
+                    + "LLW listing names, where n is the chunk's own R+LLW:<n> in MANIFEST. "
+                    + "Required for such a set and refused for any other, since a replay that "
+                    + "keeps nothing fails at the second block on the parent's state root.")
+    private boolean segbuildLlw;
+
+    @CommandLine.Option(names = {"-sw", "--segbuildLlwWindow"}, defaultValue = "0",
+            description = "Hold this many blocks of the replay's own writes instead of the number "
+                    + "the chunk declares. A diagnostic: a window larger than the range holds "
+                    + "every write, which needs no listing and so separates 'the listing is "
+                    + "short' from 'the chunk is short'.")
+    private int segbuildLlwWindow;
+
     @CommandLine.Option(names = {"-ss", "--saveState"}, arity = "1", defaultValue = "false",
             description = "Whether to persist the state produced by each block (default: ${DEFAULT-VALUE}). "
                     + "Verifying does not need it: the state roots are still checked, because executing a "
@@ -113,7 +128,7 @@ public class ExecuteBlocks extends PicoCliToolRskContextAware {
     public void execute(String[] args, NodeStopper nodeStopper) {
         preParseOptions(args);
         execute(args, () -> new ReplayRskContext(args, trieBackend, segbuildRoot(), allowWrites,
-                        segbuildFallback, segbuildResident),
+                        segbuildFallback, segbuildResident, segbuildLlw, segbuildLlwWindow),
                 nodeStopper);
     }
 
@@ -142,6 +157,11 @@ public class ExecuteBlocks extends PicoCliToolRskContextAware {
             return 1;
         }
 
+        if (segbuildLlw && trieBackend != ReplayRskContext.TrieBackend.SEGBUILD) {
+            printError("--segbuildLlw only means anything with --trieStore=SEGBUILD");
+            return 1;
+        }
+
         BlockExecutor blockExecutor = ctx.getBlockExecutor();
         BlockStore blockStore = ctx.getBlockStore();
         TrieStore trieStore = ctx.getTrieStore();
@@ -163,7 +183,12 @@ public class ExecuteBlocks extends PicoCliToolRskContextAware {
         printInfo("Executing blocks {} to {} (trieStore={}, allowWrites={}, saveState={})",
                 fromBlockNumber, toBlockNumber, trieBackend, allowWrites, saveState);
 
-        BlockRangeReplay.Result result = replay.replay(fromBlockNumber, toBlockNumber, saveState,
+        // A reduced chunk needs the written nodes, and they reach a store only when the
+        // executor saves the track. Nothing is persisted: the store holding them keeps them in
+        // memory and discards them as they expire.
+        boolean save = saveState || segbuildLlw;
+
+        BlockRangeReplay.Result result = replay.replay(fromBlockNumber, toBlockNumber, save,
                 () -> false, block -> { });
 
         if (!result.isCompleted()) {
