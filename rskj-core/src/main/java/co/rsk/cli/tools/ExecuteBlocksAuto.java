@@ -341,10 +341,34 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
 
         SegbuildChunkIndex index;
         try {
-            index = SegbuildChunkIndex.scan(root);
+            index = SegbuildChunkIndex.read(root);
         } catch (RuntimeException e) {
             printError("Cannot read the segbuild set at {}: {}", root, e.getMessage());
             return null;
+        }
+        printInfo("Segbuild set: {}", index.summary());
+        if (!index.isFromManifest()) {
+            printInfo("No MANIFEST: a directory scan cannot tell a retired chunk from a live "
+                    + "one, so an overlapping stale range would be replayed as if it were real");
+        }
+
+        // A reduced chunk carries only what its range imports. This tool holds every node it
+        // creates in the trie graph rather than in a store -- NodeReference keeps a strong
+        // reference and never releases it -- so it does not need the written nodes back from
+        // the chunk. That is the reason a reduced chunk is usable here at all; it is also why
+        // reading one buys no memory, since the retention is in the graph either way.
+        //
+        // A chunk listed as reads-only without the companion listing is a different matter: it
+        // is only safe for a replay that starts at the chunk's first block and runs to its end,
+        // which is what this tool does. Say so once rather than leave it to be discovered.
+        long reduced = index.getChunks().stream()
+                .filter(c -> index.kindOf(c) != SegbuildChunkIndex.Kind.READ_WRITE)
+                .count();
+        if (reduced > 0) {
+            printInfo("{} of {} chunks are reduced (reads only); they are replayable here "
+                    + "because every node this tool writes stays in the trie graph, but only "
+                    + "for a replay that runs a whole chunk from its first block",
+                    reduced, index.getChunks().size());
         }
 
         long from = fromBlockNumber == null ? index.getFirstBlock() : fromBlockNumber;

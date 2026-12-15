@@ -527,6 +527,8 @@ public class SegbuildTrieStore implements TrieStore {
         private final String nodeHash;
         private final String stateRoot;
         private final String key;
+        private final String blockNumber;
+        private final String transactionHash;
 
         public SegbuildMissingNodeException(@Nullable SegbuildChunk chunk, byte[] hash, String kind) {
             this(chunk, hash, kind, null);
@@ -545,10 +547,12 @@ public class SegbuildTrieStore implements TrieStore {
             super(String.format(
                     "Segbuild %s does not contain %s %s. Inside a chunk's range this means the chunk "
                             + "is damaged or incomplete; it must not be read as an absent key. "
-                            + "To have it repaired, report: node=%s stateRoot=%s key=%s",
+                            + "To have it repaired, report: block=%s tx=%s node=%s stateRoot=%s key=%s",
                     chunk == null ? "(no chunk open)" : chunk.toString(),
                     kind,
                     ByteUtil.toHexString(Arrays.copyOf(hash, hash.length)),
+                    describeBlock(),
+                    describeTransaction(),
                     ByteUtil.toHexString(Arrays.copyOf(hash, hash.length)),
                     stateRoot == null ? "(unknown)" : ByteUtil.toHexString(stateRoot),
                     key));
@@ -556,6 +560,8 @@ public class SegbuildTrieStore implements TrieStore {
             this.nodeHash = ByteUtil.toHexString(Arrays.copyOf(hash, hash.length));
             this.stateRoot = stateRoot == null ? "(unknown)" : ByteUtil.toHexString(stateRoot);
             this.key = key;
+            this.blockNumber = describeBlock();
+            this.transactionHash = describeTransaction();
         }
 
         /** The node the chunk could not serve, in hex. */
@@ -571,6 +577,26 @@ public class SegbuildTrieStore implements TrieStore {
         /** The trie key being read when the walk died, in hex, or {@code (none recorded)}. */
         public String getKey() {
             return key;
+        }
+
+        /** The block whose execution wanted the node, or {@code (none recorded)}. */
+        public String getBlockNumber() {
+            return blockNumber;
+        }
+
+        /** The transaction that wanted it, or {@code (outside a transaction)} for a block's own work. */
+        public String getTransactionHash() {
+            return transactionHash;
+        }
+
+        private static String describeBlock() {
+            Long n = co.rsk.trie.TrieReadContext.currentBlock();
+            return n == null ? "(none recorded)" : Long.toString(n);
+        }
+
+        private static String describeTransaction() {
+            String tx = co.rsk.trie.TrieReadContext.currentTransaction();
+            return tx == null ? "(outside a transaction)" : tx;
         }
 
         private static String describeKey() {

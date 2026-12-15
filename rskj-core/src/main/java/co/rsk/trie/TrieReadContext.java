@@ -34,6 +34,18 @@ public final class TrieReadContext {
 
     private static final ThreadLocal<byte[]> CURRENT_KEY = new ThreadLocal<>();
 
+    /**
+     * The block being executed, and the transaction within it, so a missing node names the work
+     * that wanted it rather than only the node.
+     *
+     * <p>A node hash alone cannot be looked up in anything: it says what is absent but not what
+     * was being done. The block number locates the failure in the chain and the transaction hash
+     * locates it within the block, which together are what a repair or a comparison against
+     * another client needs.
+     */
+    private static final ThreadLocal<Long> CURRENT_BLOCK = new ThreadLocal<>();
+    private static final ThreadLocal<String> CURRENT_TX = new ThreadLocal<>();
+
     private TrieReadContext() { /* hidden */ }
 
     /** Records the key being looked up for the duration of {@code lookup}. */
@@ -49,6 +61,36 @@ public final class TrieReadContext {
                 CURRENT_KEY.set(previous);
             }
         }
+    }
+
+    /** Records the block being executed. Cleared with {@code null}. */
+    public static void executingBlock(@Nullable Long number) {
+        if (number == null) {
+            CURRENT_BLOCK.remove();
+        } else {
+            CURRENT_BLOCK.set(number);
+        }
+    }
+
+    /** Records the transaction being executed, in hex. Cleared with {@code null}. */
+    public static void executingTransaction(@Nullable String txHash) {
+        if (txHash == null) {
+            CURRENT_TX.remove();
+        } else {
+            CURRENT_TX.set(txHash);
+        }
+    }
+
+    /** The block being executed, or null if nothing recorded one. */
+    @Nullable
+    public static Long currentBlock() {
+        return CURRENT_BLOCK.get();
+    }
+
+    /** The transaction being executed, or null outside one -- a block's own work has none. */
+    @Nullable
+    public static String currentTransaction() {
+        return CURRENT_TX.get();
     }
 
     /** The key currently being walked, or null if nothing recorded one. */

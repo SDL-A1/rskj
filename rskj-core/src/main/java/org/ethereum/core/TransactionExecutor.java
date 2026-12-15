@@ -143,15 +143,24 @@ public class TransactionExecutor {
      * @return true if the transaction is valid and executed, false if the transaction is invalid
      */
     public boolean executeTransaction() {
-        if (!this.init()) {
-            return false;
+        // Named for the duration, so a trie node that cannot be served says which transaction
+        // wanted it. A node hash on its own locates nothing: it says what is absent, not what
+        // was being done. Thread-local, set and cleared around this call, and read only when a
+        // read fails.
+        co.rsk.trie.TrieReadContext.executingTransaction(tx.getHash().toHexString());
+        try {
+            if (!this.init()) {
+                return false;
+            }
+
+            this.execute();
+            this.go();
+            this.finalization();
+
+            return true;
+        } finally {
+            co.rsk.trie.TrieReadContext.executingTransaction(null);
         }
-
-        this.execute();
-        this.go();
-        this.finalization();
-
-        return true;
     }
 
     /**
