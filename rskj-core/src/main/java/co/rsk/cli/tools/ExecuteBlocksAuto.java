@@ -199,6 +199,22 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
                     + "the parent's state root.")
     private boolean segbuildLlw;
 
+    @CommandLine.Option(names = {"-fs", "--fallbackSet"},
+            description = "A complete (RW) segbuild set to serve nodes a reduced chunk lacks, "
+                    + "instead of failing. Every node served is written to --fallbackLog with the "
+                    + "block, transaction and trie key that needed it, so one pass yields the whole "
+                    + "set of nodes this client reads and the reduced set's producer did not.")
+    private Path fallbackSet;
+
+    @CommandLine.Option(names = {"-fl", "--fallbackLog"},
+            description = "Where --fallbackSet writes what it served. Each worker gets its own "
+                    + "file, suffixed with a number, because workers replay different chunks at once.")
+    private Path fallbackLog;
+
+    /** Numbers the per-worker fallback logs, since one file cannot take concurrent appends. */
+    private final java.util.concurrent.atomic.AtomicInteger fallbackLogSeq =
+            new java.util.concurrent.atomic.AtomicInteger();
+
     /** Set when a stop is asked for, by the stop file or by Ctrl-C. Read between blocks. */
     private final AtomicBoolean stopRequested = new AtomicBoolean();
 
@@ -273,8 +289,14 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
     }
 
     private ReplayRskContext newReplayContext() {
-        return new ReplayRskContext(contextArgs, ReplayRskContext.TrieBackend.SEGBUILD,
+        ReplayRskContext context = new ReplayRskContext(contextArgs, ReplayRskContext.TrieBackend.SEGBUILD,
                 segbuildRoot(), false, segbuildFallback, true, segbuildLlw, 0);
+        if (fallbackSet != null && fallbackLog != null) {
+            Path own = fallbackLog.resolveSibling(
+                    fallbackLog.getFileName() + "." + fallbackLogSeq.getAndIncrement());
+            context.recordFallbackAgainst(fallbackSet, own);
+        }
+        return context;
     }
 
     @Nullable
