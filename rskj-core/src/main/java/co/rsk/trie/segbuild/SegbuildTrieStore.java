@@ -18,6 +18,7 @@
 package co.rsk.trie.segbuild;
 
 import co.rsk.trie.Trie;
+import co.rsk.trie.TrieReadContext;
 import co.rsk.trie.TrieDTO;
 import co.rsk.trie.TrieStore;
 import org.ethereum.db.ByteArrayWrapper;
@@ -40,6 +41,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * A strictly read-only {@link TrieStore} over the segbuild segment store.
@@ -420,16 +423,40 @@ public class SegbuildTrieStore implements TrieStore {
         }
     }
 
+    /**
+     * Hashes to report on every lookup, from -Dsegbuild.watch=hex,hex. A diagnostic for the one
+     * question a miss cannot answer: was this node even asked for? "Not requested" and "requested
+     * and served" look identical from outside, and telling them apart decided whether a fallback
+     * changes what a replay reads.
+     */
+    private static final Set<String> WATCH = Arrays.stream(
+                    System.getProperty("segbuild.watch", "").split(","))
+            .map(String::trim).filter(x -> !x.isEmpty())
+            .collect(Collectors.toSet());
+
     @Override
     public Optional<Trie> retrieve(byte[] hash) {
         byte[] message = get(hash);
+
+        if (!WATCH.isEmpty()) {
+            String h = org.ethereum.util.ByteUtil.toHexString(hash);
+            if (WATCH.contains(h)) {
+                System.err.println("WATCH block=" + TrieReadContext.currentBlock()
+                        + " hash=" + h + " " + (message == null ? "MISS" : "hit"));
+            }
+        }
 
         if (message == null) {
             if (fallback == null) {
                 throw recordMiss(new SegbuildMissingNodeException(openChunk, hash, "node", currentStateRoot));
             }
             fallbackHitCount++;
-            return fallback.retrieve(hash);
+            // Rebind to this store. The fallback returns a Trie bound to itself, and its children
+            // would then resolve against the fallback directly -- never passing through here, so
+            // never counted and, when the fallback records what it serves, never recorded. One
+            // miss would be reported where a whole subtree was actually absent. Rebinding makes
+            // each child's absence surface as its own miss, which is the point of counting at all.
+            return fallback.retrieve(hash).map(t -> Trie.fromMessage(t.toMessage(), this));
         }
 
         return Optional.of(Trie.fromMessage(message, this).markAsSaved());
