@@ -191,6 +191,14 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
                     + "directory, and every worker opens its own.")
     private boolean segbuildFallback;
 
+    @CommandLine.Option(names = {"-sl", "--segbuildLlw"}, defaultValue = "false",
+            description = "Read a reduced (reads-only) chunk set, keeping the nodes each replay "
+                    + "writes: the last n blocks of them plus the long-lived ones that chunk's "
+                    + "LLW listing names, where n is its own R+LLW:<n> in MANIFEST. Required for "
+                    + "such a set; without it a replay fails at the second block of a chunk, on "
+                    + "the parent's state root.")
+    private boolean segbuildLlw;
+
     /** Set when a stop is asked for, by the stop file or by Ctrl-C. Read between blocks. */
     private final AtomicBoolean stopRequested = new AtomicBoolean();
 
@@ -266,7 +274,7 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
 
     private ReplayRskContext newReplayContext() {
         return new ReplayRskContext(contextArgs, ReplayRskContext.TrieBackend.SEGBUILD,
-                segbuildRoot(), false, segbuildFallback, true);
+                segbuildRoot(), false, segbuildFallback, true, segbuildLlw, 0);
     }
 
     @Nullable
@@ -352,23 +360,23 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
                     + "one, so an overlapping stale range would be replayed as if it were real");
         }
 
-        // A reduced chunk carries only what its range imports. This tool holds every node it
-        // creates in the trie graph rather than in a store -- NodeReference keeps a strong
-        // reference and never releases it -- so it does not need the written nodes back from
-        // the chunk. That is the reason a reduced chunk is usable here at all; it is also why
-        // reading one buys no memory, since the retention is in the graph either way.
-        //
-        // A chunk listed as reads-only without the companion listing is a different matter: it
-        // is only safe for a replay that starts at the chunk's first block and runs to its end,
-        // which is what this tool does. Say so once rather than leave it to be discovered.
+        // A reduced chunk carries only what its range imports, so the nodes its range writes
+        // have to come from somewhere: `SegbuildLlwTrieStore`, behind --segbuildLlw. Without it
+        // the replay fails at the second block of a chunk, on the parent's state root -- which
+        // the previous block wrote. Say so once rather than leave it to be discovered.
         long reduced = index.getChunks().stream()
                 .filter(c -> index.kindOf(c) != SegbuildChunkIndex.Kind.READ_WRITE)
                 .count();
         if (reduced > 0) {
-            printInfo("{} of {} chunks are reduced (reads only); they are replayable here "
-                    + "because every node this tool writes stays in the trie graph, but only "
-                    + "for a replay that runs a whole chunk from its first block",
+            printInfo("{} of {} chunks are reduced (reads only); they need --segbuildLlw, "
+                    + "which keeps the nodes this replay writes -- a chunk omits them, and "
+                    + "every block is re-seeded from the parent's state root, which the "
+                    + "previous block wrote",
                     reduced, index.getChunks().size());
+            if (!segbuildLlw) {
+                printError("The set is reduced but --segbuildLlw was not given; every reduced "
+                        + "chunk will fail at its second block");
+            }
         }
 
         long from = fromBlockNumber == null ? index.getFirstBlock() : fromBlockNumber;
@@ -757,7 +765,7 @@ public class ExecuteBlocksAuto extends PicoCliToolRskContextAware {
                     context.getBlockStore(), context.getTrieStore(), context.getStateRootHandler());
 
             BlockRangeReplay.Result result = replay.replay(job.getFromBlock(), job.getToBlock(),
-                    false, stopRequested::get, block -> {
+                    segbuildLlw, stopRequested::get, block -> {
                         status.currentBlock = block;
                         blocksDone.incrementAndGet();
                     },
