@@ -23,6 +23,7 @@ import co.rsk.db.StateRootsStore;
 import co.rsk.db.StateRootsStoreImpl;
 import co.rsk.trie.TrieStore;
 import co.rsk.trie.TrieStoreImpl;
+import co.rsk.trie.segbuild.RecordingFallbackStore;
 import co.rsk.trie.segbuild.SegbuildChunkIndex;
 import co.rsk.trie.segbuild.SegbuildLlwTrieStore;
 import co.rsk.trie.segbuild.SegbuildTrieStore;
@@ -79,6 +80,20 @@ public class ReplayRskContext extends RskContext {
     /** Hold each segbuild chunk in heap rather than reading it from RocksDB. */
     private final boolean segbuildResident;
 
+    /**
+     * A second, complete segbuild set to serve what a reduced chunk lacks -- and a file to write
+     * down every node it serves. Unlike {@code segbuildFallback}, which reads the node's own
+     * unitrie, this needs no unitrie at all: a trimmed database with only blocks and state roots
+     * is enough, because the RW set holds the state.
+     */
+    @Nullable
+    private Path segbuildFallbackSet;
+    @Nullable
+    private Path fallbackLogPath;
+
+    @Nullable
+    private RecordingFallbackStore recordingFallback;
+
     @Nullable
     private SegbuildTrieStore segbuildTrieStore;
     private SegbuildLlwTrieStore llwTrieStore;
@@ -118,6 +133,17 @@ public class ReplayRskContext extends RskContext {
         this.segbuildLlw = segbuildLlw;
     }
 
+    /** Serve reduced-chunk misses from {@code set}, recording each one to {@code log}. */
+    public void recordFallbackAgainst(@Nullable Path set, @Nullable Path log) {
+        this.segbuildFallbackSet = set;
+        this.fallbackLogPath = log;
+    }
+
+    @Nullable
+    public RecordingFallbackStore getRecordingFallback() {
+        return recordingFallback;
+    }
+
     /** The store keeping the replay's own writes, when a reduced chunk is being read. */
     @Nullable
     public SegbuildLlwTrieStore getLlwTrieStore() {
@@ -151,7 +177,15 @@ public class ReplayRskContext extends RskContext {
             if (segbuildRoot == null) {
                 throw new IllegalStateException("A segbuild root directory is required for the segbuild backend");
             }
-            TrieStore fallback = segbuildFallback ? buildUnitrieStore(trieStorePath) : null;
+            TrieStore fallback;
+            if (segbuildFallbackSet != null && fallbackLogPath != null) {
+                recordingFallback = new RecordingFallbackStore(
+                        new SegbuildTrieStore(SegbuildChunkIndex.read(segbuildFallbackSet)),
+                        fallbackLogPath);
+                fallback = recordingFallback;
+            } else {
+                fallback = segbuildFallback ? buildUnitrieStore(trieStorePath) : null;
+            }
             // Same node-cache budget the unitrie backend gets, so the two are comparable. Ignored
             // in resident mode, where a cache in front of a resident chunk only duplicates it.
             SegbuildChunkIndex index = SegbuildChunkIndex.read(segbuildRoot);
