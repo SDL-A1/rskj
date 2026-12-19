@@ -68,8 +68,11 @@ import java.util.List;
  */
 public class ExportBlocksIndex {
 
-    private static final byte[] MAGIC = "RSKJIDX1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] MAGIC = "RSKJIDX2".getBytes(StandardCharsets.US_ASCII);
     private static final int HASH_LEN = 32;
+    /** Cumulative difficulty, left-padded. A BigInteger in rskj; 32 bytes holds the chain's. */
+    private static final int WORK_LEN = 32;
+    private static final int RECORD_LEN = HASH_LEN + WORK_LEN;
     private static final int HEADER_LEN = 32;
 
     public static void main(String[] args) throws IOException {
@@ -101,7 +104,7 @@ public class ExportBlocksIndex {
         long written = 0;
         long gaps = 0;
         long forks = 0;
-        byte[] zero = new byte[HASH_LEN];
+        byte[] zero = new byte[RECORD_LEN];
 
         try (OutputStream os = new BufferedOutputStream(Files.newOutputStream(out), 1 << 20)) {
             ByteBuffer header = ByteBuffer.allocate(HEADER_LEN);
@@ -109,7 +112,7 @@ public class ExportBlocksIndex {
             os.write(header.array());
 
             for (long n = from; n <= to; n++) {
-                byte[] hash = zero;
+                byte[] record = zero;
                 List<IndexedBlockStore.BlockInfo> at = index.getBlocksByNumber(n);
                 if (at != null && !at.isEmpty()) {
                     if (at.size() > 1) {
@@ -117,17 +120,24 @@ public class ExportBlocksIndex {
                     }
                     for (IndexedBlockStore.BlockInfo bi : at) {
                         if (bi.isMainChain()) {
-                            hash = bi.getHash().getBytes();
+                            record = new byte[RECORD_LEN];
+                            System.arraycopy(bi.getHash().getBytes(), 0, record, 0, HASH_LEN);
+                            byte[] work = bi.getCummDifficulty().asBigInteger().toByteArray();
+                            // toByteArray is two's complement and may carry a leading zero byte for
+                            // sign; take the low WORK_LEN bytes and right-align them.
+                            int take = Math.min(work.length, WORK_LEN);
+                            System.arraycopy(work, work.length - take, record,
+                                    RECORD_LEN - take, take);
                             break;
                         }
                     }
                 }
-                if (hash == zero) {
+                if (record == zero) {
                     gaps++;
                 } else {
                     written++;
                 }
-                os.write(hash, 0, HASH_LEN);
+                os.write(record, 0, RECORD_LEN);
 
                 if ((n - from) % 1_000_000 == 0 && n > from) {
                     System.out.printf("  %d of %d%n", n - from, count);
